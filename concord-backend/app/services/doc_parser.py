@@ -122,37 +122,12 @@ class DocParser:
 
     def _extract_ocr_gemini(self, file_content: bytes) -> str:
         """
-        Uses Gemini 2.5 Flash's native multimodal capabilities to transcribe scanned PDF documents.
-        This provides high quality OCR with zero external binary dependencies.
+        OCR extraction is disabled in offline mode.
         """
-        if not self.llm_orchestrator.gemini_client:
-            raise HTTPException(
-                status_code=400,
-                detail="OCR fallback is unavailable because Gemini API is not configured on the backend."
-            )
-        
-        try:
-            logger.info("Executing Gemini-based OCR for scanned PDF.")
-            # Upload file as inline bytes with pdf MIME type
-            from google.genai import types
-            
-            response = self.llm_orchestrator.gemini_client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=[
-                    types.Part.from_bytes(
-                        data=file_content,
-                        mime_type="application/pdf"
-                    ),
-                    "Read this PDF and perform OCR to extract all the text exactly as written. If there are tables, represent them as Markdown tables."
-                ]
-            )
-            return response.text or ""
-        except Exception as e:
-            logger.error(f"Gemini OCR extraction failed: {e}")
-            raise HTTPException(
-                status_code=500,
-                detail="Gemini OCR extraction failed. Please re-export the file as text-based or try again."
-            )
+        raise HTTPException(
+            status_code=400,
+            detail="OCR extraction is disabled because the system is running in 100% offline mode."
+        )
 
     def _validate_readability(self, text: str, ext: str, force_ocr: bool) -> str:
         cleaned_text = text.strip()

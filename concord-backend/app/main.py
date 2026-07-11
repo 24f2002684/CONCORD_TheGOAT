@@ -2,10 +2,12 @@ import time
 import logging
 from collections import defaultdict
 from typing import Dict, List
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.routers import auth, sessions, documents
+from app.services.llm_service import initialize_model
 
 # Configure Logging
 logging.basicConfig(
@@ -14,10 +16,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("concord")
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Load model and tokenizer once on startup
+    initialize_model()
+    yield
+
 app = FastAPI(
     title="CONCORD API",
     description="Backend API for CONCORD: AI-Mediated Contract Negotiation Platform",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
 # CORS configuration

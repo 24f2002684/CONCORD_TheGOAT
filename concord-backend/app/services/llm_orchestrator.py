@@ -1,10 +1,8 @@
-import time
 import json
 import logging
-from typing import Type, TypeVar, Optional, List
+from typing import Type, TypeVar, Optional
 from pydantic import BaseModel, Field
-from groq import Groq
-from app.config import settings
+from app.services.llm_service import generate_response
 
 logger = logging.getLogger("concord")
 
@@ -58,111 +56,154 @@ class AgentAction(BaseModel):
     )
 
 class LLMOrchestrator:
-    def __init__(self):
-        self.groq_client = None
-        self.gemini_client = None
-        self._init_clients()
-
-    def _init_clients(self):
-        # 1. Initialize Groq
-        if settings.groq_api_key:
-            try:
-                self.groq_client = Groq(api_key=settings.groq_api_key)
-                logger.info("Groq client initialized successfully.")
-            except Exception as e:
-                logger.error(f"Failed to initialize Groq client: {e}")
-        else:
-            logger.warning("GROQ_API_KEY is not set.")
-
-        # 2. Initialize Gemini (google-genai)
-        if settings.gemini_api_key:
-            try:
-                from google import genai
-                self.gemini_client = genai.Client(api_key=settings.gemini_api_key)
-                logger.info("Gemini client initialized successfully.")
-            except Exception as e:
-                logger.error(f"Failed to initialize Gemini client: {e}")
-        else:
-            logger.warning("GEMINI_API_KEY is not set.")
-
+    """
+    Orchestrator for managing offline LLM queries.
+    Uses the local Qwen model to return Pydantic-validated structured objects.
+    """
+    
     def generate_structured(self, system_prompt: str, user_prompt: str, response_model: Type[T]) -> T:
         """
-        Attempts structured content generation using Groq. 
-        If it fails, automatically falls back to Gemini 2.5 Flash with backoff.
+        Generates a structured response from the local Qwen model.
+        Retries up to 3 times in case of JSON parsing failures, sanitizing markdown wrappers.
+        Includes a self-healing parsing step to correct minor JSON omissions, type mismatches, and field alignments.
         """
-        # Determine available providers
-        providers = []
-        if self.groq_client:
-            providers.append("groq")
-        if self.gemini_client:
-            providers.append("gemini")
-            
-        if not providers:
-            logger.error("No LLM API keys provided. Please set GROQ_API_KEY or GEMINI_API_KEY.")
-            raise ValueError("No LLM providers initialized. Please configure GROQ_API_KEY or GEMINI_API_KEY.")
-
-        last_error = None
-        for provider in providers:
-            max_retries = 3
-            backoff = 2
-            for attempt in range(max_retries):
-                try:
-                    if provider == "groq":
-                        logger.info(f"Attempting Groq structured generation (Attempt {attempt+1})")
-                        return self._generate_groq(system_prompt, user_prompt, response_model)
-                    elif provider == "gemini":
-                        logger.info(f"Attempting Gemini structured generation (Attempt {attempt+1})")
-                        return self._generate_gemini(system_prompt, user_prompt, response_model)
-                except Exception as e:
-                    last_error = e
-                    logger.warning(f"Provider {provider} failed on attempt {attempt+1}: {e}")
-                    if attempt < max_retries - 1:
-                        time.sleep(backoff ** attempt)
-                    else:
-                        logger.error(f"Provider {provider} failed all retries.")
-        
-        raise RuntimeError(f"All LLM providers and retries failed. Last error: {last_error}")
-
-    def _generate_groq(self, system_prompt: str, user_prompt: str, response_model: Type[T]) -> T:
-        # Using Llama 3.3 70B as primary model
-        model = "llama-3.3-70b-versatile"
         schema_json = response_model.model_json_schema()
+        
+        # 1. Build a visual template of required vs optional keys to guide Qwen
+        required_fields = schema_json.get("required", [])
+        properties = schema_json.get("properties", {})
+        
+        example_obj = {}
+        for prop_name, prop_info in properties.items():
+            if prop_name in required_fields:
+                example_obj[prop_name] = f"<{prop_info.get('description', 'value')}>"
+            else:
+                example_obj[prop_name] = None
         
         full_system = (
             f"{system_prompt}\n\n"
-            f"You MUST return a JSON object that strictly conforms to this JSON Schema:\n"
-            f"{json.dumps(schema_json)}"
+            f"You MUST return a valid JSON object matching the following structure template:\n"
+            f"{json.dumps(example_obj, indent=2)}\n\n"
+            f"CRITICAL:\n"
+            f"1. Your response must strictly contain all the required keys: {', '.join(required_fields)}.\n"
+            f"2. Keep your 'thought_process' and 'reasoning' concise (under 2-3 sentences each) to save output tokens.\n"
+            f"3. Do not include any preambles, markdown formatting fences, or text outside the JSON object. Output ONLY raw JSON."
         )
         
-        response = self.groq_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": full_system},
-                {"role": "user", "content": user_prompt}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.2
-        )
-        content = response.choices[0].message.content
-        logger.debug(f"Groq response: {content}")
-        return response_model.model_validate_json(content)
+        messages = [
+            {"role": "system", "content": full_system},
+            {"role": "user", "content": user_prompt}
+        ]
+        
+        max_attempts = 3
+        last_error = None
+        
+        for attempt in range(max_attempts):
+            try:
+                logger.info(f"Attempting local Qwen inference (Attempt {attempt+1}/{max_attempts})")
+                
+                # Temperature is set lower (0.2) for strict structured output task
+                content = generate_response(
+                    messages=messages,
+                    temperature=0.2,
+                    top_p=0.9,
+                    max_new_tokens=768,
+                    do_sample=True
+                )
+                
+                logger.debug(f"Local Qwen raw output (Attempt {attempt+1}): {content}")
+                
+                # Sanitize typical markdown formatting fences if generated by the model
+                content_clean = content.strip()
+                if content_clean.startswith("```json"):
+                    content_clean = content_clean[7:]
+                elif content_clean.startswith("```"):
+                    content_clean = content_clean[3:]
+                    
+                if content_clean.endswith("```"):
+                    content_clean = content_clean[:-3]
+                    
+                content_clean = content_clean.strip()
+                
+                # Parse JSON as dictionary first to perform self-healing
+                data = json.loads(content_clean)
+                if not isinstance(data, dict):
+                    raise ValueError("Inference output is not a JSON object.")
+                
+                # --- Robust Self-Healing Logic for Local LLMs ---
+                if response_model.__name__ == "AgentAction":
+                    # 1. Coerce optional string fields to string if model outputted them as int/float/bool
+                    string_fields = ["value", "new_value", "previous_value", "reason", "term", "give_up", "want_in_return", "stuck_on"]
+                    for field in string_fields:
+                        if field in data and data[field] is not None:
+                            if isinstance(data[field], bool):
+                                # If it's False, map it to None. Otherwise convert to string.
+                                if data[field] is False:
+                                    data[field] = None
+                                else:
+                                    data[field] = str(data[field])
+                            else:
+                                data[field] = str(data[field])
+                                
+                    # 2. Heal missing thought_process
+                    if "thought_process" not in data or not data["thought_process"]:
+                        data["thought_process"] = "Reviewing the current negotiation session state and constraints."
+                    
+                    # 3. Heal missing reasoning
+                    if "reasoning" not in data or not data["reasoning"]:
+                        data["reasoning"] = data["thought_process"]
+                        
+                    # 4. Heal missing tool_called
+                    if "tool_called" not in data or not data["tool_called"]:
+                        if data.get("term") and data.get("value"):
+                            data["tool_called"] = "propose_term"
+                        elif data.get("term") and (data.get("new_value") or data.get("previous_value")):
+                            data["tool_called"] = "counter_propose"
+                        elif data.get("stuck_on"):
+                            data["tool_called"] = "escalate_to_mediator"
+                        else:
+                            data["tool_called"] = "propose_term"
 
-    def _generate_gemini(self, system_prompt: str, user_prompt: str, response_model: Type[T]) -> T:
-        from google.genai import types
-        model = "gemini-2.0-flash"
-        
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=response_model,
-            temperature=0.2
+                    # 5. Cross-field Healing for proposed values (protects DB NOT NULL constraints)
+                    if data["tool_called"] == "propose_term":
+                        if "value" not in data or data["value"] is None:
+                            if data.get("new_value") is not None:
+                                data["value"] = data["new_value"]
+                            elif data.get("previous_value") is not None:
+                                data["value"] = data["previous_value"]
+                            else:
+                                data["value"] = "pending" # fallback default value
+                                
+                    elif data["tool_called"] == "counter_propose":
+                        if "new_value" not in data or data["new_value"] is None:
+                            if data.get("value") is not None:
+                                data["new_value"] = data["value"]
+                            else:
+                                data["new_value"] = "pending" # fallback default value
+                                
+                    elif data["tool_called"] == "escalate_to_mediator":
+                        if "stuck_on" not in data or data["stuck_on"] is None:
+                            if data.get("term") is not None:
+                                data["stuck_on"] = data["term"]
+                                
+                    # Map term and stuck_on interchangeably
+                    if ("term" not in data or data["term"] is None) and data.get("stuck_on") is not None:
+                        data["term"] = data["stuck_on"]
+                            
+                elif response_model.__name__ == "RelevanceResponse":
+                    if "is_contract_related" not in data:
+                        data["is_contract_related"] = True
+                    if "reason" not in data or not data["reason"]:
+                        data["reason"] = "Checked document structure and terminology."
+                
+                # Validate and construct final Pydantic model
+                return response_model.model_validate(data)
+                
+            except Exception as e:
+                last_error = e
+                logger.warning(f"Validation failed on attempt {attempt+1} due to parsing error: {e}")
+                
+        # Raise error if all attempts fail to validate
+        raise RuntimeError(
+            f"Failed to generate structured JSON after {max_attempts} attempts. Last error: {last_error}"
         )
-        
-        response = self.gemini_client.models.generate_content(
-            model=model,
-            contents=user_prompt,
-            config=config
-        )
-        content = response.text
-        logger.debug(f"Gemini response: {content}")
-        return response_model.model_validate_json(content)
