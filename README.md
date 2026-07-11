@@ -65,6 +65,9 @@ Users privately configure:
 The AI agents negotiate autonomously while keeping confidential constraints hidden from the opposing party.
 
 Only the final agreement is presented for human approval.
+## 🎥 Demo Video
+
+**Demo Video:** [Click Here](https://drive.google.com/file/d/1S1b4gEhfA_RrePwrEameSNPWrfYSenU1/view?usp=sharing)
 
 ---
 
